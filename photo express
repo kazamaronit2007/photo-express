@@ -1,0 +1,849 @@
+Nice — here’s the **entire Flask project** pasted so you can copy–paste each file into your own folder.
+Create a project folder (e.g., `photo_express_flask`) and replicate this structure:
+
+```
+photo_express_flask/
+├─ app.py
+├─ requirements.txt
+├─ Procfile
+├─ render.yaml
+├─ .gitignore
+├─ README.md
+└─ templates/
+   ├─ base.html
+   ├─ index.html
+   ├─ services.html
+   ├─ gallery.html
+   ├─ booking.html
+   ├─ payment.html
+   ├─ thanks.html
+   ├─ contact.html
+   ├─ admin_login.html
+   ├─ admin_dashboard.html
+   ├─ admin_bookings.html
+   ├─ admin_services.html
+   └─ admin_gallery.html
+└─ static/
+   ├─ css/
+   │  └─ styles.css
+   └─ uploads/   (keep this folder; uploaded images will be saved here)
+```
+
+---
+
+# 1) `requirements.txt`
+
+```text
+Flask==3.0.3
+Flask-Login==0.6.3
+Flask-SQLAlchemy==3.1.1
+Werkzeug==3.0.3
+gunicorn==22.0.0
+Pillow==10.3.0
+```
+
+# 2) `Procfile`
+
+```text
+web: gunicorn app:app
+```
+
+# 3) `render.yaml`
+
+```yaml
+services:
+  - type: web
+    name: photo-express-flask
+    env: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: gunicorn app:app
+    envVars:
+      - key: SECRET_KEY
+        generateValue: true
+```
+
+# 4) `.gitignore`
+
+```text
+__pycache__/
+*.pyc
+instance/
+*.sqlite3
+.env
+venv/
+.venv/
+static/uploads/*
+!.gitkeep
+```
+
+Create an empty `.gitkeep` file inside `static/uploads/` so the folder is kept in git.
+
+---
+
+# 5) `app.py`
+
+```python
+import os
+from datetime import datetime
+from flask import Flask, render_template, request, redirect, url_for, flash, jsonify
+from flask_sqlalchemy import SQLAlchemy
+from flask_login import LoginManager, UserMixin, login_user, login_required, logout_user, current_user
+from werkzeug.security import generate_password_hash, check_password_hash
+from werkzeug.utils import secure_filename
+
+BASE_DIR = os.path.abspath(os.path.dirname(__file__))
+UPLOAD_FOLDER = os.path.join('static', 'uploads')
+ALLOWED_EXTENSIONS = {'png', 'jpg', 'jpeg', 'webp'}
+
+app = Flask(__name__)
+app.config['SECRET_KEY'] = os.getenv('SECRET_KEY', 'dev-secret-change-me')
+app.config['SQLALCHEMY_DATABASE_URI'] = 'sqlite:///' + os.path.join(BASE_DIR, 'database.sqlite3')
+app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
+app.config['UPLOAD_FOLDER'] = UPLOAD_FOLDER
+os.makedirs(UPLOAD_FOLDER, exist_ok=True)
+
+db = SQLAlchemy(app)
+login_manager = LoginManager(app)
+login_manager.login_view = 'admin_login'
+
+
+# -------------------- MODELS --------------------
+class User(db.Model, UserMixin):
+    id = db.Column(db.Integer, primary_key=True)
+    username = db.Column(db.String(80), unique=True, nullable=False)
+    password_hash = db.Column(db.String(256), nullable=False)
+
+    def set_password(self, password):
+        self.password_hash = generate_password_hash(password)
+
+    def check_password(self, password):
+        return check_password_hash(self.password_hash, password)
+
+
+class Service(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    title = db.Column(db.String(120), nullable=False)
+    description = db.Column(db.Text, nullable=True)
+    price = db.Column(db.String(50), nullable=True)  # e.g., "₹2999 onwards"
+
+
+class GalleryImage(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    filename = db.Column(db.String(255), nullable=False)
+    caption = db.Column(db.String(255), nullable=True)
+
+
+class Booking(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    name = db.Column(db.String(120), nullable=False)
+    email = db.Column(db.String(120), nullable=True)
+    phone = db.Column(db.String(20), nullable=False)
+    event_type = db.Column(db.String(120), nullable=False)
+    event_date = db.Column(db.String(50), nullable=False)  # store as string for simplicity
+    message = db.Column(db.Text, nullable=True)
+    payment_txn_id = db.Column(db.String(120), nullable=True)
+    payment_screenshot = db.Column(db.String(255), nullable=True)
+    status = db.Column(db.String(20), default='pending')  # pending / confirmed / cancelled
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+
+
+@login_manager.user_loader
+def load_user(user_id):
+    return User.query.get(int(user_id))
+
+
+# -------------------- HELPERS --------------------
+def allowed_file(filename):
+    return '.' in filename and filename.rsplit('.', 1)[1].lower() in ALLOWED_EXTENSIONS
+
+
+# -------------------- PUBLIC ROUTES --------------------
+@app.route('/')
+def index():
+    services = Service.query.all()
+    gallery = GalleryImage.query.order_by(GalleryImage.id.desc()).limit(12).all()
+    return render_template('index.html', services=services, gallery=gallery)
+
+
+@app.route('/services')
+def services():
+    services = Service.query.all()
+    return render_template('services.html', services=services)
+
+
+@app.route('/gallery')
+def gallery():
+    gallery = GalleryImage.query.order_by(GalleryImage.id.desc()).all()
+    return render_template('gallery.html', gallery=gallery)
+
+
+@app.route('/booking', methods=['GET', 'POST'])
+def booking():
+    if request.method == 'POST':
+        name = request.form.get('name')
+        email = request.form.get('email')
+        phone = request.form.get('phone')
+        event_type = request.form.get('event_type')
+        event_date = request.form.get('event_date')
+        message = request.form.get('message')
+
+        if not (name and phone and event_type and event_date):
+            flash('Please fill all required fields', 'danger')
+            return redirect(url_for('booking'))
+
+        bk = Booking(name=name, email=email, phone=phone, event_type=event_type,
+                     event_date=event_date, message=message)
+        db.session.add(bk)
+        db.session.commit()
+        flash('Booking request submitted! Please upload your UPI/GPay/Paytm payment screenshot next.', 'success')
+        return redirect(url_for('booking_payment', booking_id=bk.id))
+    return render_template('booking.html')
+
+
+@app.route('/booking/payment/<int:booking_id>', methods=['GET', 'POST'])
+def booking_payment(booking_id):
+    bk = Booking.query.get_or_404(booking_id)
+    if request.method == 'POST':
+        txn = request.form.get('payment_txn_id')
+        file = request.files.get('payment_screenshot')
+
+        if txn:
+            bk.payment_txn_id = txn
+
+        if file and allowed_file(file.filename):
+            filename = secure_filename(f"booking_{booking_id}_" + file.filename)
+            save_path = os.path.join(app.config['UPLOAD_FOLDER'], filename)
+            file.save(save_path)
+            bk.payment_screenshot = filename
+
+        db.session.commit()
+        flash('Payment details uploaded successfully!', 'success')
+        return redirect(url_for('booking_thanks', booking_id=bk.id))
+
+    return render_template('payment.html', booking=bk)
+
+
+@app.route('/booking/thanks/<int:booking_id>')
+def booking_thanks(booking_id):
+    bk = Booking.query.get_or_404(booking_id)
+    return render_template('thanks.html', booking=bk)
+
+
+@app.route('/contact')
+def contact():
+    return render_template('contact.html')
+
+
+# -------------------- ADMIN ROUTES --------------------
+@app.route('/admin/login', methods=['GET', 'POST'])
+def admin_login():
+    if request.method == 'POST':
+        username = request.form.get('username')
+        password = request.form.get('password')
+        user = User.query.filter_by(username=username).first()
+        if user and user.check_password(password):
+            login_user(user)
+            flash('Logged in successfully.', 'success')
+            return redirect(url_for('admin_dashboard'))
+        else:
+            flash('Invalid username or password', 'danger')
+    return render_template('admin_login.html')
+
+
+@app.route('/admin/logout')
+@login_required
+def admin_logout():
+    logout_user()
+    flash('Logged out.', 'info')
+    return redirect(url_for('admin_login'))
+
+
+@app.route('/admin')
+@login_required
+def admin_dashboard():
+    counts = {
+        'bookings': Booking.query.count(),
+        'pending': Booking.query.filter_by(status='pending').count(),
+        'confirmed': Booking.query.filter_by(status='confirmed').count(),
+        'services': Service.query.count(),
+        'gallery': GalleryImage.query.count(),
+    }
+    recent = Booking.query.order_by(Booking.created_at.desc()).limit(10).all()
+    return render_template('admin_dashboard.html', counts=counts, recent=recent)
+
+
+@app.route('/admin/bookings')
+@login_required
+def admin_bookings():
+    bookings = Booking.query.order_by(Booking.created_at.desc()).all()
+    return render_template('admin_bookings.html', bookings=bookings)
+
+
+@app.route('/admin/bookings/<int:booking_id>/status', methods=['POST'])
+@login_required
+def admin_booking_status(booking_id):
+    bk = Booking.query.get_or_404(booking_id)
+    status = request.form.get('status')
+    if status in ['pending', 'confirmed', 'cancelled']:
+        bk.status = status
+        db.session.commit()
+        flash('Booking status updated', 'success')
+    return redirect(url_for('admin_bookings'))
+
+
+@app.route('/admin/services', methods=['GET', 'POST'])
+@login_required
+def admin_services():
+    if request.method == 'POST':
+        title = request.form.get('title')
+        description = request.form.get('description')
+        price = request.form.get('price')
+        if title:
+            s = Service(title=title, description=description, price=price)
+            db.session.add(s)
+            db.session.commit()
+            flash('Service added', 'success')
+        return redirect(url_for('admin_services'))
+    services = Service.query.all()
+    return render_template('admin_services.html', services=services)
+
+
+@app.route('/admin/services/<int:service_id>/delete', methods=['POST'])
+@login_required
+def admin_service_delete(service_id):
+    s = Service.query.get_or_404(service_id)
+    db.session.delete(s)
+    db.session.commit()
+    flash('Service deleted', 'info')
+    return redirect(url_for('admin_services'))
+
+
+@app.route('/admin/gallery', methods=['GET', 'POST'])
+@login_required
+def admin_gallery():
+    if request.method == 'POST':
+        caption = request.form.get('caption')
+        file = request.files.get('image')
+        if file and allowed_file(file.filename):
+            filename = secure_filename(f"gallery_{datetime.utcnow().strftime('%Y%m%d%H%M%S')}_{file.filename}")
+            save_path = os.path.join(app.config['UPLOAD_FOLDER'], filename)
+            file.save(save_path)
+            g = GalleryImage(filename=filename, caption=caption)
+            db.session.add(g)
+            db.session.commit()
+            flash('Image uploaded', 'success')
+        else:
+            flash('Please upload a valid image (png/jpg/jpeg/webp)', 'danger')
+        return redirect(url_for('admin_gallery'))
+    images = GalleryImage.query.order_by(GalleryImage.id.desc()).all()
+    return render_template('admin_gallery.html', images=images)
+
+
+@app.route('/admin/gallery/<int:image_id>/delete', methods=['POST'])
+@login_required
+def admin_gallery_delete(image_id):
+    img = GalleryImage.query.get_or_404(image_id)
+    try:
+        os.remove(os.path.join(app.config['UPLOAD_FOLDER'], img.filename))
+    except Exception:
+        pass
+    db.session.delete(img)
+    db.session.commit()
+    flash('Image deleted', 'info')
+    return redirect(url_for('admin_gallery'))
+
+
+# -------------------- JSON APIs --------------------
+@app.route('/api/services')
+def api_services():
+    data = [
+        {'id': s.id, 'title': s.title, 'description': s.description, 'price': s.price}
+        for s in Service.query.all()
+    ]
+    return jsonify(data)
+
+
+@app.route('/api/bookings')
+@login_required
+def api_bookings():
+    data = [
+        {
+            'id': b.id, 'name': b.name, 'email': b.email, 'phone': b.phone,
+            'event_type': b.event_type, 'event_date': b.event_date,
+            'message': b.message, 'payment_txn_id': b.payment_txn_id,
+            'status': b.status, 'created_at': b.created_at.isoformat()
+        } for b in Booking.query.order_by(Booking.created_at.desc()).all()
+    ]
+    return jsonify(data)
+
+
+# -------------------- INIT --------------------
+@app.before_first_request
+def init_db():
+    db.create_all()
+    # create default admin if none
+    if not User.query.first():
+        user = User(username='admin')
+        user.set_password('admin123')
+        db.session.add(user)
+        # seed example services
+        db.session.add_all([
+            Service(title='Wedding Photography', description='Full-day coverage with album', price='₹19,999 onwards'),
+            Service(title='Birthday Shoot', description='2-hour shoot + edited photos', price='₹2,999 onwards'),
+            Service(title='Anniversary Package', description='Indoor/Outdoor options', price='₹4,999 onwards'),
+        ])
+        db.session.commit()
+
+
+if __name__ == '__main__':
+    app.run(host='0.0.0.0', port=5000, debug=True)
+```
+
+---
+
+# 6) `static/css/styles.css`
+
+```css
+/* Minimal modern styles */
+body { font-family: system-ui, -apple-system, Segoe UI, Roboto, Arial, sans-serif; background: #0b1220; color: #e6edf7; }
+a { color: #8ab4ff; text-decoration: none; }
+a:hover { text-decoration: underline; }
+.navbar { display:flex; gap:16px; align-items:center; padding:16px 24px; background:#0f172a; position:sticky; top:0; z-index:10; border-bottom:1px solid #1f2937; }
+.brand { font-weight: 800; font-size: 20px; letter-spacing: 0.5px; }
+.container { max-width: 1000px; margin: 0 auto; padding: 24px; }
+.grid { display:grid; gap:16px; }
+.grid-3 { grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); }
+.card { background:#111827; border:1px solid #1f2937; border-radius:16px; padding:16px; box-shadow: 0 10px 30px rgba(0,0,0,0.25); }
+.card h3 { margin-top:0; }
+.btn { display:inline-block; padding:10px 14px; border-radius:10px; border:1px solid #334155; background:#1f2937; color:#e6edf7; }
+.btn:hover { background:#334155; }
+.input, select, textarea { width:100%; padding:10px 12px; border-radius:10px; border:1px solid #334155; background:#0b1220; color:#e6edf7; }
+label { font-size:14px; color:#9fb0c7; }
+.table { width:100%; border-collapse: collapse; }
+.table th, .table td { border-bottom:1px solid #243045; padding:10px; text-align:left; }
+.status { padding:4px 8px; border-radius:9999px; font-size:12px; border:1px solid #334155; }
+.badge { font-size: 12px; padding: 6px 10px; border-radius: 999px; background: #1f2937; border:1px solid #334155; }
+.footer { color:#9fb0c7; text-align:center; padding:40px 16px; border-top:1px solid #1f2937; margin-top:40px; }
+.hero { display:grid; gap:16px; align-items:center; grid-template-columns: 1.2fr 1fr; }
+.hero h1 { font-size: 36px; margin:0; }
+@media (max-width: 800px) {
+  .hero { grid-template-columns: 1fr; }
+}
+```
+
+---
+
+# 7) `templates/base.html`
+
+```html
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Photo eXpress</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/styles.css') }}">
+</head>
+<body>
+  <nav class="navbar">
+    <div class="brand"><a href="{{ url_for('index') }}">📸 Photo eXpress</a></div>
+    <div style="flex:1"></div>
+    <a href="{{ url_for('services') }}">Services</a>
+    <a href="{{ url_for('gallery') }}">Gallery</a>
+    <a href="{{ url_for('booking') }}" class="btn">Book Now</a>
+    <a href="{{ url_for('contact') }}">Contact</a>
+    {% if current_user.is_authenticated %}
+      <a href="{{ url_for('admin_dashboard') }}">Admin</a>
+      <a href="{{ url_for('admin_logout') }}">Logout</a>
+    {% else %}
+      <a href="{{ url_for('admin_login') }}">Admin</a>
+    {% endif %}
+  </nav>
+
+  <main class="container">
+    {% with messages = get_flashed_messages(with_categories=True) %}
+      {% if messages %}
+        <div class="grid">
+        {% for category, message in messages %}
+          <div class="card">{{ message }}</div>
+        {% endfor %}
+        </div>
+      {% endif %}
+    {% endwith %}
+    {% block content %}{% endblock %}
+  </main>
+
+  <footer class="footer">
+    <p>© {{ 2025 }} Photo eXpress • Free UPI/Paytm/GPay support</p>
+  </footer>
+</body>
+</html>
+```
+
+# 8) `templates/index.html`
+
+```html
+{% extends 'base.html' %}
+{% block content %}
+<section class="hero">
+  <div>
+    <h1>Capture moments that matter.</h1>
+    <p>Weddings • Birthdays • Anniversaries • Events • Studio Shoots</p>
+    <p><a class="btn" href="{{ url_for('booking') }}">Start a Booking</a></p>
+    <div class="badge">Fast • Affordable • Professional</div>
+  </div>
+  <div class="card">
+    <h3>Popular Services</h3>
+    <div class="grid grid-3">
+      {% for s in services %}
+      <div class="card">
+        <h3>{{ s.title }}</h3>
+        <p>{{ s.description }}</p>
+        {% if s.price %}<p class="badge">{{ s.price }}</p>{% endif %}
+      </div>
+      {% endfor %}
+    </div>
+  </div>
+</section>
+
+<section style="margin-top:24px">
+  <h2>Latest Work</h2>
+  <div class="grid grid-3">
+    {% for g in gallery %}
+    <div class="card">
+      <img src="{{ url_for('static', filename='uploads/' ~ g.filename) }}" alt="Gallery" style="width:100%; border-radius:12px;"/>
+      {% if g.caption %}<p style="margin-top:8px">{{ g.caption }}</p>{% endif %}
+    </div>
+    {% else %}
+    <div class="card">No images yet. Add some from Admin → Gallery.</div>
+    {% endfor %}
+  </div>
+</section>
+{% endblock %}
+```
+
+# 9) `templates/services.html`
+
+```html
+{% extends 'base.html' %}
+{% block content %}
+<h1>Our Services</h1>
+<div class="grid grid-3">
+  {% for s in services %}
+  <div class="card">
+    <h3>{{ s.title }}</h3>
+    <p>{{ s.description }}</p>
+    {% if s.price %}<p class="badge">{{ s.price }}</p>{% endif %}
+  </div>
+  {% else %}
+  <div class="card">No services yet. Add some from Admin → Services.</div>
+  {% endfor %}
+</div>
+{% endblock %}
+```
+
+# 10) `templates/gallery.html`
+
+```html
+{% extends 'base.html' %}
+{% block content %}
+<h1>Gallery</h1>
+<div class="grid grid-3">
+  {% for g in gallery %}
+  <div class="card">
+    <img src="{{ url_for('static', filename='uploads/' ~ g.filename) }}" alt="Gallery image" style="width:100%; border-radius:12px;"/>
+    {% if g.caption %}<p style="margin-top:8px">{{ g.caption }}</p>{% endif %}
+  </div>
+  {% else %}
+  <div class="card">No images yet.</div>
+  {% endfor %}
+</div>
+{% endblock %}
+```
+
+# 11) `templates/booking.html`
+
+```html
+{% extends 'base.html' %}
+{% block content %}
+<h1>Booking Form</h1>
+<form method="post" class="grid" style="max-width:700px">
+  <div>
+    <label>Name*</label>
+    <input class="input" name="name" required>
+  </div>
+  <div>
+    <label>Email</label>
+    <input class="input" name="email" type="email">
+  </div>
+  <div>
+    <label>Phone*</label>
+    <input class="input" name="phone" required>
+  </div>
+  <div>
+    <label>Event Type*</label>
+    <select name="event_type" class="input" required>
+      <option>Wedding</option>
+      <option>Anniversary</option>
+      <option>Birthday</option>
+      <option>Studio Shoot</option>
+      <option>Other</option>
+    </select>
+  </div>
+  <div>
+    <label>Event Date*</label>
+    <input class="input" name="event_date" type="date" required>
+  </div>
+  <div>
+    <label>Message</label>
+    <textarea class="input" name="message" rows="4"></textarea>
+  </div>
+  <button class="btn" type="submit">Submit Booking</button>
+</form>
+{% endblock %}
+```
+
+# 12) `templates/payment.html`
+
+```html
+{% extends 'base.html' %}
+{% block content %}
+<h1>Payment Confirmation</h1>
+<p>Pay via UPI/Paytm/GPay to your studio's UPI ID. Then upload a screenshot and (optional) transaction ID.</p>
+<form method="post" enctype="multipart/form-data" class="grid" style="max-width:700px">
+  <div>
+    <label>Transaction ID</label>
+    <input class="input" name="payment_txn_id" placeholder="e.g., UPI Txn ID">
+  </div>
+  <div>
+    <label>Payment Screenshot (png/jpg/jpeg/webp)</label>
+    <input class="input" name="payment_screenshot" type="file" accept="image/*">
+  </div>
+  <button class="btn" type="submit">Upload</button>
+</form>
+<div class="card" style="margin-top:16px">
+  <h3>Booking Summary</h3>
+  <p><b>Name:</b> {{ booking.name }}</p>
+  <p><b>Phone:</b> {{ booking.phone }}</p>
+  <p><b>Event:</b> {{ booking.event_type }} on {{ booking.event_date }}</p>
+  {% if booking.payment_txn_id %}<p><b>Txn:</b> {{ booking.payment_txn_id }}</p>{% endif %}
+  {% if booking.payment_screenshot %}
+    <p><b>Screenshot:</b></p>
+    <img src="{{ url_for('static', filename='uploads/' ~ booking.payment_screenshot) }}" style="max-width:320px; border-radius:12px"/>
+  {% endif %}
+</div>
+{% endblock %}
+```
+
+# 13) `templates/thanks.html`
+
+```html
+{% extends 'base.html' %}
+{% block content %}
+<h1>Thank you!</h1>
+<p>Your booking request and payment details were submitted. We'll contact you soon.</p>
+<p><a class="btn" href="{{ url_for('index') }}">Back to Home</a></p>
+{% endblock %}
+```
+
+# 14) `templates/contact.html`
+
+```html
+{% extends 'base.html' %}
+{% block content %}
+<h1>Contact</h1>
+<div class="grid">
+  <div class="card">
+    <h3>Photo eXpress Studio</h3>
+    <p>Delhi, India</p>
+    <p>Phone: +91-90000-00000</p>
+    <p>Email: hello@photoexpress.example</p>
+  </div>
+  <div class="card">
+    <h3>Business Hours</h3>
+    <p>Mon–Sun: 9:00 AM – 8:00 PM</p>
+  </div>
+</div>
+{% endblock %}
+```
+
+# 15) `templates/admin_login.html`
+
+```html
+{% extends 'base.html' %}
+{% block content %}
+<h1>Admin Login</h1>
+<form method="post" class="grid" style="max-width:400px">
+  <div>
+    <label>Username</label>
+    <input class="input" name="username" required>
+  </div>
+  <div>
+    <label>Password</label>
+    <input class="input" name="password" type="password" required>
+  </div>
+  <button class="btn" type="submit">Login</button>
+</form>
+{% endblock %}
+```
+
+# 16) `templates/admin_dashboard.html`
+
+```html
+{% extends 'base.html' %}
+{% block content %}
+<h1>Admin Dashboard</h1>
+<div class="grid grid-3">
+  <div class="card"><h3>Total Bookings</h3><div class="badge">{{ counts.bookings }}</div></div>
+  <div class="card"><h3>Pending</h3><div class="badge">{{ counts.pending }}</div></div>
+  <div class="card"><h3>Confirmed</h3><div class="badge">{{ counts.confirmed }}</div></div>
+  <div class="card"><h3>Services</h3><div class="badge">{{ counts.services }}</div></div>
+  <div class="card"><h3>Gallery</h3><div class="badge">{{ counts.gallery }}</div></div>
+</div>
+
+<div class="card" style="margin-top:16px">
+  <h3>Recent Bookings</h3>
+  <table class="table">
+    <thead><tr><th>ID</th><th>Name</th><th>Event</th><th>Date</th><th>Status</th></tr></thead>
+    <tbody>
+      {% for b in recent %}
+      <tr>
+        <td>{{ b.id }}</td>
+        <td>{{ b.name }}</td>
+        <td>{{ b.event_type }}</td>
+        <td>{{ b.event_date }}</td>
+        <td><span class="status">{{ b.status }}</span></td>
+      </tr>
+      {% else %}
+      <tr><td colspan="5">No bookings yet.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endblock %}
+```
+
+# 17) `templates/admin_bookings.html`
+
+```html
+{% extends 'base.html' %}
+{% block content %}
+<h1>All Bookings</h1>
+<table class="table">
+  <thead>
+    <tr><th>ID</th><th>Name</th><th>Phone</th><th>Event</th><th>Date</th><th>Txn</th><th>Screenshot</th><th>Status</th><th>Action</th></tr>
+  </thead>
+  <tbody>
+    {% for b in bookings %}
+    <tr>
+      <td>{{ b.id }}</td>
+      <td>{{ b.name }}</td>
+      <td>{{ b.phone }}</td>
+      <td>{{ b.event_type }}</td>
+      <td>{{ b.event_date }}</td>
+      <td>{{ b.payment_txn_id or '-' }}</td>
+      <td>
+        {% if b.payment_screenshot %}
+          <a href="{{ url_for('static', filename='uploads/' ~ b.payment_screenshot) }}" target="_blank">View</a>
+        {% else %}-{% endif %}
+      </td>
+      <td><span class="status">{{ b.status }}</span></td>
+      <td>
+        <form method="post" action="{{ url_for('admin_booking_status', booking_id=b.id) }}">
+          <select name="status" class="input" style="max-width:160px; display:inline-block">
+            <option value="pending" {% if b.status == 'pending' %}selected{% endif %}>Pending</option>
+            <option value="confirmed" {% if b.status == 'confirmed' %}selected{% endif %}>Confirmed</option>
+            <option value="cancelled" {% if b.status == 'cancelled' %}selected{% endif %}>Cancelled</option>
+          </select>
+          <button class="btn" type="submit">Update</button>
+        </form>
+      </td>
+    </tr>
+    {% else %}
+    <tr><td colspan="9">No bookings yet.</td></tr>
+    {% endfor %}
+  </tbody>
+</table>
+{% endblock %}
+```
+
+# 18) `templates/admin_services.html`
+
+```html
+{% extends 'base.html' %}
+{% block content %}
+<h1>Services</h1>
+<form method="post" class="grid" style="max-width:700px">
+  <div>
+    <label>Title</label>
+    <input class="input" name="title" required>
+  </div>
+  <div>
+    <label>Description</label>
+    <textarea class="input" name="description" rows="3"></textarea>
+  </div>
+  <div>
+    <label>Price</label>
+    <input class="input" name="price" placeholder="₹2999 onwards">
+  </div>
+  <button class="btn" type="submit">Add Service</button>
+</form>
+
+<div class="card" style="margin-top:16px">
+  <h3>Existing</h3>
+  <table class="table">
+    <thead><tr><th>Title</th><th>Price</th><th>Action</th></tr></thead>
+    <tbody>
+      {% for s in services %}
+      <tr>
+        <td>{{ s.title }}</td>
+        <td>{{ s.price or '-' }}</td>
+        <td>
+          <form method="post" action="{{ url_for('admin_service_delete', service_id=s.id) }}" onsubmit="return confirm('Delete service?')">
+            <button class="btn" type="submit">Delete</button>
+          </form>
+        </td>
+      </tr>
+      {% else %}
+      <tr><td colspan="3">No services yet.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endblock %}
+```
+
+# 19) `templates/admin_gallery.html`
+
+```html
+{% extends 'base.html' %}
+{% block content %}
+<h1>Gallery</h1>
+<form method="post" enctype="multipart/form-data" class="grid" style="max-width:700px">
+  <div>
+    <label>Caption</label>
+    <input class="input" name="caption">
+  </div>
+  <div>
+    <label>Image (png/jpg/jpeg/webp)</label>
+    <input class="input" name="image" type="file" accept="image/*" required>
+  </div>
+  <button class="btn" type="submit">Upload</button>
+</form>
+
+<div class="grid grid-3" style="margin-top:16px">
+  {% for img in images %}
+  <div class="card">
+    <img src="{{ url_for('static', filename='uploads/' ~ img.filename) }}" style="width:100%; border-radius:12px"/>
+    {% if img.caption %}<p style="margin-top:8px">{{ img.caption }}</p>{% endif %}
+    <form method="post" action="{{ url_for('admin_gallery_delete', image_id=img.id) }}" onsubmit="return confirm('Delete image?')">
+      <button class="btn" type="submit">Delete</button>
+    </form>
+  </div>
+  {% else %}
+  <div class="card">No images yet.</div>
+  {% endfor %}
+</div>
+{% endblock %}
+
